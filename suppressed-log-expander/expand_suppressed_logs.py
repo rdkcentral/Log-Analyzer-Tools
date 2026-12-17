@@ -1,765 +1,812 @@
 #!/usr/bin/env python3
 """
-expand_suppressed_logs.py — Reconstruct suppressed log messages.
+expand_suppressed_logs.py - Restore log messages collapsed by RDK log suppression.
 
-Reads an RDK log file and expands [SUPPRESS] summary lines back into
-individual repeated messages with reconstructed timestamps.
+The RDK log suppressor writes the first two cycles of a repeating message
+pattern and replaces the rest with summary metadata:
 
-Reconstruction strategy:
-  - Sporadic:  Uses exact timestamps from the "At:" line that follows.
-  - Periodic:  Interpolates evenly between start and end window times.
-  - Burst:     Interpolates at the detected rate between start and end.
-  - Multi-msg: Looks backward for the 2 visible pattern cycles, then
-               replays the pattern with interpolated timing.
+  [SUPPRESS] "<message>" repeated N times (<mode> <detail>, <window>)
+  [SUPPRESS] L-message pattern repeated N times (<mode> <detail>, <window>)
+    At: [MM-DD] HH:MM:SS.uuuuuu, ...          (sporadic only: cycle start times)
+    Suppressed: "<message>" repeated N times  (multi-message: one line per slot)
+
+This tool removes that metadata and puts the suppressed messages back, in
+their original order, with reconstructed timestamps. It handles both
+producers:
+
+  * rdk_logger (in-process).  Each summary line is logged under the module and
+    level of the message it describes. Suppressed messages always start at the
+    first "Suppressed:" slot; a slot counted one higher than the header was
+    also dropped in a final, partial cycle. "At:" holds the exact start of
+    each suppressed cycle, recorded at most once per second.
+  * log_suppress.sh (sysint-broadband, offline).  Bare summary lines follow the
+    two visible cycles directly; "At:" lists every suppressed cycle start;
+    "(no timestamp)" marks files whose lines carry no timestamp.
+
+Input may be a log upload archive (.tgz/.tar.gz/.tar/.tar.bz2/.tar.xz), a
+directory, or a single log file. Archives produce a new archive with the same
+members, metadata and compression, where every file that held summaries is
+expanded and every other member is copied unchanged.
 
 Usage:
-  python3 expand_suppressed_logs.py <logfile> [--output <outfile>]
-  python3 expand_suppressed_logs.py <logfile>  (writes to stdout)
-
-Example:
-  python3 expand_suppressed_logs.py /tmp/Hotspotlog.txt.0 --output /tmp/expanded.log
+  expand_suppressed_logs.py <Logs.tgz> [-o <out.tgz>]
+  expand_suppressed_logs.py <log_dir>  [-o <out_dir>]
+  expand_suppressed_logs.py <logfile>  [-o <outfile>]     (stdout if no -o)
 """
 
-import re
-import sys
 import argparse
+import copy
+import os
+import re
+import shutil
+import sys
+import tarfile
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import List, Optional
 
 
-# --- RDK log line pattern ---
-# 2026-06-23T10:04:37.765754 [INFO ] [HOTSPOT] [18111] message
-LOG_LINE_RE = re.compile(
-    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\s+'
-    r'\[(\w+\s*)\]\s+'
-    r'\[([^\]]+)\]\s+'
-    r'\[(\d+)\]\s+'
-    r'(.*)$'
-)
+# ---------------------------------------------------------------------------
+# Log line model
+# ---------------------------------------------------------------------------
 
-# [SUPPRESS] "message" repeated N times (behavior detail, HH:MM:SS-HH:MM:SS)
-SUPPRESS_SINGLE_RE = re.compile(
-    r'\[SUPPRESS\]\s+"(.+?)"\s+repeated\s+(\d+)\s+times\s+'
-    r'\((\w+)([^,]*),\s*([^)]+)\)'
-)
+# rdk_logger record: "<ISO-T ts> [LEVEL] [MODULE] [pid] <message>"
+RDK_LINE_RE = re.compile(
+    r'^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)'
+    r'(?P<tail> \[[^\]]*\] \[[^\]]*\] \[(?P<pid>\d+)\] )(?P<msg>.*)$')
 
-# [SUPPRESS] L-message pattern repeated N times (behavior detail, HH:MM:SS-HH:MM:SS)
-SUPPRESS_MULTI_RE = re.compile(
-    r'\[SUPPRESS\]\s+(\d+)-message pattern repeated\s+(\d+)\s+times\s+'
-    r'\((\w+)([^,]*),\s*([^)]+)\)'
-)
-
-# "At:" timestamp line:  At: [06-23] 10:04:41, 10:04:47, ...
-AT_LINE_RE = re.compile(r'^\s*At:\s+(.+)$')
-
-# Multi-message per-string breakdown line:
-#   Suppressed: "<message>" repeated N times
-# Emitted by the C summary formatter after a multi-message [SUPPRESS] header so
-# T1 grep telemetry can count each individual pattern string. The expander
-# reconstructs those messages itself, so these lines are consumed (skipped).
-SUPPRESS_BREAKDOWN_RE = re.compile(
-    r'^\s*Suppressed:\s+"(.+)"\s+repeated\s+(\d+)\s+times\s*$'
-)
-
-# Individual timestamps in "At:" line (supports HH:MM:SS and HH:MM:SS.uuuuuu)
-TS_RE = re.compile(r'(?:\[(\d{2}-\d{2})\]\s+)?(\d{2}:\d{2}:\d{2})(?:\.(\d+))?')
-
-# [SUPPRESS] "message" repeated N times (no timestamp)
-# Emitted by the shell suppressor (log_suppress.sh) for component log files
-# whose lines carry no parseable timestamp. Reconstruction just re-emits N
-# copies of the message with no timestamp.
-SUPPRESS_NOTS_RE = re.compile(
-    r'\[SUPPRESS\]\s+"(.+?)"\s+repeated\s+(\d+)\s+times\s+\(no timestamp\)'
-)
-
-# General (non-rdk-logger) timestamp formats used by component log files that
-# do NOT go through rdk_logger. The shell suppressor emits BARE [SUPPRESS]
-# lines into these files, and their visible cycles keep the component's own
-# timestamp format. Each entry: (name, anchored regex, strptime fmt, reemit
-# prefix, reemit suffix). group(1) = timestamp core; optional group(2) = a
-# trailing 'Z' (ISO only). The regex consumes one trailing whitespace so the
-# message starts at match end.
-GENERIC_TS_FORMATS = [
-    ('iso_t_us',  re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)(Z?)\s'), '%Y-%m-%dT%H:%M:%S.%f', '', ''),
-    ('iso_sp_us', re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)()\s'),    '%Y-%m-%d %H:%M:%S.%f', '', ''),
-    ('short_us',  re.compile(r'^(\d{6}-\d{2}:\d{2}:\d{2}\.\d+)()\s'),                '%y%m%d-%H:%M:%S.%f', '', ''),
-    ('iso_t',     re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(Z?)\s'),       '%Y-%m-%dT%H:%M:%S', '', ''),
-    ('iso_sp',    re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})()\s'),         '%Y-%m-%d %H:%M:%S', '', ''),
-    ('short',     re.compile(r'^(\d{6}-\d{2}:\d{2}:\d{2})()\s'),                     '%y%m%d-%H:%M:%S', '', ''),
-    # Non-rdk component formats observed in production logs
-    ('ymd8_us',   re.compile(r'^(\d{8} \d{6}\.\d+)()\s'),                            '%Y%m%d %H%M%S.%f', '', ''),
-    ('dot_date',  re.compile(r'^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})()\s'),       '%Y.%m.%d %H:%M:%S', '', ''),
-    ('yr_mon_dd', re.compile(r'^(\d{4} [A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2})()\s'),   '%Y %b %d %H:%M:%S', '', ''),
-    ('ctime_yr',  re.compile(r'^([A-Za-z]{3} [A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2} \d{4})()\s'), '%a %b %d %H:%M:%S %Y', '', ''),
-    ('brk_iso',   re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s'),        '%Y-%m-%d %H:%M:%S', '[', ']'),
-    ('brk_ctime', re.compile(r'^\[([A-Za-z]{3} [A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2} \d{4})\]\s'), '%a %b %d %H:%M:%S %Y', '[', ']'),
-    ('syslog_md', re.compile(r'^([A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2})()\s'),         '%b %d %H:%M:%S', '', ''),
-    ('syslog_dm', re.compile(r'^(\d{2} [A-Za-z]{3} \d{2}:\d{2}:\d{2})()\s'),         '%d %b %H:%M:%S', '', ''),
+# Timestamp formats of component logs that do not use rdk_logger (the shell
+# suppressor writes bare summaries into these). Each entry:
+#   (regex with groups head/ts/tail, strptime format)
+# where head + ts + tail is everything before the message.
+GENERIC_FORMATS = [
+    (r'^(?P<head>)(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)(?P<tail>Z?\s)', '%Y-%m-%dT%H:%M:%S.%f'),
+    (r'^(?P<head>)(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)(?P<tail>\s)', '%Y-%m-%d %H:%M:%S.%f'),
+    (r'^(?P<head>)(?P<ts>\d{6}-\d{2}:\d{2}:\d{2}\.\d+)(?P<tail>\s)', '%y%m%d-%H:%M:%S.%f'),
+    (r'^(?P<head>)(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?P<tail>Z?\s)', '%Y-%m-%dT%H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?P<tail>\s)', '%Y-%m-%d %H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>\d{6}-\d{2}:\d{2}:\d{2})(?P<tail>\s)', '%y%m%d-%H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>\d{8} \d{6}\.\d+)(?P<tail>\s)', '%Y%m%d %H%M%S.%f'),
+    (r'^(?P<head>)(?P<ts>\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})(?P<tail>\s)', '%Y.%m.%d %H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>\d{4} [A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2})(?P<tail>\s)', '%Y %b %d %H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})(?P<tail>\s)', '%a %b %d %H:%M:%S %Y'),
+    (r'^(?P<head>\[)(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?P<tail>\]\s)', '%Y-%m-%d %H:%M:%S'),
+    (r'^(?P<head>\[)(?P<ts>[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})(?P<tail>\]\s)', '%a %b %d %H:%M:%S %Y'),
+    (r'^(?P<head>\[OneWifi\] )(?P<ts>\d{6}-\d{2}:\d{2}:\d{2}\.\d+)(?P<tail><[A-Z]>\s+)', '%y%m%d-%H:%M:%S.%f'),
+    (r'^(?P<head>)(?P<ts>[A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2})(?P<tail>\s)', '%b %d %H:%M:%S'),
+    (r'^(?P<head>)(?P<ts>\d{2} [A-Za-z]{3} \d{2}:\d{2}:\d{2})(?P<tail>\s)', '%d %b %H:%M:%S'),
 ]
+GENERIC_FORMATS = [(re.compile(rx), fmt) for rx, fmt in GENERIC_FORMATS]
 
-# ctime with timezone token: "Fri Jun 12 11:02:06 UTC 2026" (SSHLogins, etc.)
-# The TZ (group 2) is baked into the re-emit format as a literal so it survives
-# reconstruction without relying on strptime %Z.
+# ctime with a timezone token, e.g. "Fri Jun 12 11:02:06 UTC 2026"
 CTIME_TZ_RE = re.compile(
-    r'^([A-Za-z]{3} [A-Za-z]{3} \d{2} \d{2}:\d{2}:\d{2}) ([A-Z]{2,4}) (\d{4})\s'
-)
+    r'^(?P<head>)(?P<ts>[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} (?P<tz>[A-Z]{2,5}) \d{4})(?P<tail>\s)')
 
 
-def parse_generic_ts(line):
-    """Try to parse a leading timestamp for a non-rdk-logger line.
-    Returns (dt, reemit_fmt, prefix, suffix, message) or None."""
-    m = CTIME_TZ_RE.match(line)
+@dataclass
+class Line:
+    raw: str                       # line text without its newline
+    msg: str                       # message part, used for matching
+    kind: str = 'bare'             # 'rdk' | 'generic' | 'bare'
+    dt: Optional[datetime] = None
+    pid: Optional[str] = None
+    head: str = ''                 # text before the timestamp
+    tail: str = ''                 # text between timestamp and message
+    ts_fmt: Optional[str] = None
+    frac_digits: int = 0
+
+
+def parse_line(raw: str) -> Line:
+    text = raw[:-1] if raw.endswith('\r') else raw
+
+    m = RDK_LINE_RE.match(text)
     if m:
+        ts = m.group('ts')
+        frac = len(ts.split('.', 1)[1]) if '.' in ts else 0
+        fmt = '%Y-%m-%dT%H:%M:%S.%f' if frac else '%Y-%m-%dT%H:%M:%S'
         try:
-            dt = datetime.strptime(f"{m.group(1)} {m.group(3)}", '%a %b %d %H:%M:%S %Y')
-            reemit_fmt = f'%a %b %d %H:%M:%S {m.group(2)} %Y'
-            return dt, reemit_fmt, '', '', line[m.end():]
+            dt = datetime.strptime(ts[:26] if frac > 6 else ts, fmt)
+        except ValueError:
+            dt = None
+        return Line(raw, m.group('msg'), 'rdk', dt, m.group('pid'), '', m.group('tail'), fmt, frac)
+
+    m = CTIME_TZ_RE.match(text)
+    if m:
+        tz = m.group('tz')
+        fmt = '%a %b %d %H:%M:%S ' + tz + ' %Y'
+        try:
+            dt = datetime.strptime(m.group('ts'), fmt)
+            return Line(raw, text[m.end():], 'generic', dt, None, '', m.group('tail'), fmt, 0)
         except ValueError:
             pass
-    for _name, rx, fmt, pre, post in GENERIC_TS_FORMATS:
-        m = rx.match(line)
-        if m:
+
+    for rx, fmt in GENERIC_FORMATS:
+        m = rx.match(text)
+        if not m:
+            continue
+        ts = m.group('ts')
+        frac = len(ts.split('.', 1)[1]) if '%f' in fmt else 0
+        try:
+            dt = datetime.strptime(ts if frac <= 6 else ts[:len(ts) - frac + 6], fmt)
+        except ValueError:
+            continue
+        return Line(raw, text[m.end():], 'generic', dt, None, m.group('head'), m.group('tail'), fmt, frac)
+
+    return Line(raw, text)
+
+
+def format_ts(dt: datetime, fmt: str, frac_digits: int) -> str:
+    if '%f' not in fmt:
+        return dt.strftime(fmt)
+    base = dt.strftime(fmt.replace('%f', '@@FRAC@@'))
+    frac = f'{dt.microsecond:06d}'
+    frac = frac[:frac_digits] if frac_digits <= 6 else frac + '0' * (frac_digits - 6)
+    return base.replace('@@FRAC@@', frac)
+
+
+def group_records(physical: List[str]):
+    """Join each rdk_logger line with the lines that continue its message.
+
+    A message with embedded or trailing newlines spans several physical lines;
+    only the first carries the rdk_logger prefix. Returns (raw, parsed) lists.
+    """
+    raws, parsed = [], []
+    for text in physical:
+        line = parse_line(text)
+        if (line.kind == 'bare' and parsed and parsed[-1].kind == 'rdk'
+                and not HEADER_RE.match(line.msg) and not AT_RE.match(line.msg)):
+            prev = parsed[-1]
+            raws[-1] += '\n' + text
+            prev.raw = raws[-1]
+            prev.msg += '\n' + text
+            continue
+        raws.append(text)
+        parsed.append(line)
+    return raws, parsed
+
+
+def render(template: Line, dt: Optional[datetime], msg: str) -> str:
+    """A line in the template's format carrying msg, stamped with dt."""
+    if template.kind == 'bare' or template.ts_fmt is None or dt is None:
+        return msg
+    return template.head + format_ts(dt, template.ts_fmt, template.frac_digits) + template.tail + msg
+
+
+# ---------------------------------------------------------------------------
+# Summary metadata
+# ---------------------------------------------------------------------------
+
+HEADER_RE = re.compile(
+    r'^\[SUPPRESS\] (?:"(?P<msg>.*)"|(?P<plen>\d+)-message pattern) repeated (?P<n>\d+) times '
+    r'\((?:(?P<mode>burst|periodic|sporadic)(?: (?P<detail>[^,]*))?, '
+    r'(?P<win>at \d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2})'
+    r'|(?P<nots>no timestamp))\)\s*$', re.S)
+AT_RE = re.compile(r'^\s*At: (?P<list>.*\S)\s*$')
+SLOT_RE = re.compile(r'^\s*Suppressed: "(?P<msg>.*)" repeated (?P<n>\d+) times\s*$', re.S)
+AT_ITEM_RE = re.compile(r'(?:\[(\d{2})-(\d{2})\]\s+)?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?')
+
+ONE_SECOND = timedelta(seconds=1)
+TOLERANCE = timedelta(milliseconds=50)
+
+
+def resolve_hms(hms: str, ref: datetime) -> datetime:
+    """HH:MM:SS on the reference date, or the day before if that is later than ref."""
+    h, m, s = (int(x) for x in hms.split(':'))
+    dt = ref.replace(hour=h, minute=m, second=s, microsecond=0)
+    if dt > ref + ONE_SECOND:
+        dt -= timedelta(days=1)
+    return dt
+
+
+def parse_window(win: str, ref: datetime):
+    if win.startswith('at '):
+        t = resolve_hms(win[3:], ref)
+        return t, t
+    first, last = win.split('-')
+    start = resolve_hms(first, ref)
+    end = start.replace(hour=int(last[0:2]), minute=int(last[3:5]), second=int(last[6:8]))
+    if end < start:
+        end += timedelta(days=1)
+    return start, end
+
+
+def parse_at_list(text: str, ref: datetime) -> List[datetime]:
+    out = []
+    day = ref
+    for m in AT_ITEM_RE.finditer(text):
+        if m.group(1):
+            mon, mday = int(m.group(1)), int(m.group(2))
             try:
-                dt = datetime.strptime(m.group(1), fmt)
+                day = ref.replace(month=mon, day=mday)
             except ValueError:
                 continue
-            zsfx = m.group(2) if (m.lastindex and m.lastindex >= 2) else ''
-            return dt, fmt, pre, post + zsfx, line[m.end():]
-    return None
+            if day > ref + timedelta(days=1):
+                day = day.replace(year=day.year - 1)
+        usec = int((m.group(6) or '0').ljust(6, '0'))
+        out.append(day.replace(hour=int(m.group(3)), minute=int(m.group(4)),
+                               second=int(m.group(5)), microsecond=usec))
+    return out
 
 
-# OneWifi format: [OneWifi] YYMMDD-HH:MM:SS.µs<L>  message   (L = I/E/W/D)
-ONEWIFI_RE = re.compile(
-    r'^\[OneWifi\] (\d{6}-\d{2}:\d{2}:\d{2}\.\d+)<([A-Z])>(\s+)(.*)$'
-)
-
-
-def parse_log_line(line):
-    """Parse a log line into a unified model.
-
-    Never returns None: every line is classified as one of
-      - 'rdk':     rdk_logger prefixed ISO-T  (<ts> [lvl] [mod] [pid] <msg>)
-      - 'generic': other component format      (<ts> <msg>)
-      - 'bare':    no parseable timestamp      (<msg>)
-    so the expander works for rdk_logger AND shell-suppressor output alike.
-    """
-    raw = line.rstrip('\n')
-
-    # 1. rdk_logger prefixed ISO-T format
-    m = LOG_LINE_RE.match(raw)
+def detail_gaps(mode: str, detail: str, plen: int) -> List[float]:
+    """Candidate cycle gaps (seconds) implied by the summary's timing detail."""
+    gaps = []
+    m = re.search(r'~(\d+) msg/s', detail or '')
+    if m and int(m.group(1)) > 0:
+        rate = float(m.group(1))
+        gaps += [plen / rate, 1.0 / rate]       # rdk: messages/s; shell multi: cycles/s
+    m = re.search(r'~every (\d+)(min|ms|s)', detail or '')
     if m:
-        ts = m.group(1)
-        try:
-            dt = datetime.strptime(ts[:26], '%Y-%m-%dT%H:%M:%S.%f')
-        except ValueError:
-            dt = None
-        return {
-            'raw': raw, 'style': 'rdk', 'dt': dt, 'timestamp': ts,
-            'level': m.group(2).strip(), 'module': m.group(3), 'pid': m.group(4),
-            'message': m.group(5), 'ts_fmt': '%Y-%m-%dT%H:%M:%S.%f', 'zsfx': '',
-        }
-
-    # 2. Generic timestamped component line
-    g = parse_generic_ts(raw)
-    if g:
-        dt, fmt, pre, post, message = g
-        return {
-            'raw': raw, 'style': 'generic', 'dt': dt, 'timestamp': raw[:len(raw) - len(message)].rstrip(),
-            'level': None, 'module': None, 'pid': None,
-            'message': message, 'ts_fmt': fmt, 'ts_pre': pre, 'ts_post': post,
-        }
-
-    # 3. OneWifi format
-    ow = ONEWIFI_RE.match(raw)
-    if ow:
-        try:
-            dt = datetime.strptime(ow.group(1), '%y%m%d-%H:%M:%S.%f')
-        except ValueError:
-            dt = None
-        return {
-            'raw': raw, 'style': 'onewifi', 'dt': dt, 'timestamp': ow.group(1),
-            'level': ow.group(2), 'module': None, 'pid': None, 'ow_sep': ow.group(3),
-            'message': ow.group(4), 'ts_fmt': '%y%m%d-%H:%M:%S.%f', 'zsfx': '',
-        }
-
-    # 4. Bare line (no timestamp at all)
-    return {
-        'raw': raw, 'style': 'bare', 'dt': None, 'timestamp': '',
-        'level': None, 'module': None, 'pid': None,
-        'message': raw, 'ts_fmt': None, 'zsfx': '',
-    }
+        unit = {'min': 60.0, 's': 1.0, 'ms': 0.001}[m.group(2)]
+        value = int(m.group(1)) * unit
+        gaps += [value, value + unit / 2]       # the detail is truncated, not rounded
+    return [g for g in gaps if g > 0]
 
 
-def parse_window(window_str, reference_date):
-    """Parse time window like '10:04:40-10:05:36' or 'at 10:04:40' into (start_dt, end_dt).
-    reference_date is the full SUPPRESS line datetime (used to resolve day)."""
-    if window_str.startswith('at '):
-        t = window_str[3:]
-        dt = parse_time_with_date(t, reference_date)
-        # If the time is after the SUPPRESS line, it must be previous day
-        if dt > reference_date:
-            dt -= timedelta(days=1)
-        return dt, dt
+# ---------------------------------------------------------------------------
+# Expansion of one file
+# ---------------------------------------------------------------------------
 
-    parts = window_str.split('-')
-    if len(parts) == 2:
-        start_dt = parse_time_with_date(parts[0], reference_date)
-        end_dt = parse_time_with_date(parts[1], reference_date)
-        # If start is after SUPPRESS line time, it's on the previous day
-        if start_dt > reference_date:
-            start_dt -= timedelta(days=1)
-        # End should be >= start; if not, it crossed midnight
-        if end_dt < start_dt:
-            end_dt += timedelta(days=1)
-        return start_dt, end_dt
-
-    return None, None
+def same_message(line_msg: str, slot_msg: str, loose: bool) -> bool:
+    """rdk_logger quotes the message verbatim; the shell suppressor trims it."""
+    if loose:
+        return line_msg.strip() == slot_msg.strip()
+    return line_msg.rstrip('\r\n') == slot_msg
 
 
-def parse_time_with_date(time_str, reference_date):
-    """Parse HH:MM:SS using reference_date for the date portion."""
-    parts = time_str.strip().split(':')
-    if len(parts) != 3:
-        return reference_date
-    h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
-    return reference_date.replace(hour=h, minute=m, second=s, microsecond=0)
+@dataclass
+class Slot:
+    msg: str
+    count: int
+    template: Line
+    visible: List[int] = field(default_factory=list)   # file indexes, latest cycle first
 
 
-def parse_at_timestamps(at_text, reference_date):
-    """Parse the 'At:' line content into a list of datetime objects.
-    Supports both HH:MM:SS (legacy) and HH:MM:SS.uuuuuu (microsecond) formats.
-    Adds sub-second offsets when multiple timestamps share the same second."""
-    timestamps = []
-    current_date = None
-
-    for m in TS_RE.finditer(at_text):
-        date_part = m.group(1)  # "06-23" or None
-        time_part = m.group(2)  # "10:04:41"
-        usec_part = m.group(3)  # "234567" or None
-
-        if date_part:
-            mon, day = int(date_part[:2]), int(date_part[3:5])
-            current_date = reference_date.replace(month=mon, day=day)
-
-        if current_date is None:
-            current_date = reference_date
-
-        h, mi, s = [int(x) for x in time_part.split(':')]
-        usec = 0
-        if usec_part:
-            # Normalize to 6 digits (pad or truncate)
-            usec_str = usec_part.ljust(6, '0')[:6]
-            usec = int(usec_str)
-        dt = current_date.replace(hour=h, minute=mi, second=s, microsecond=usec)
-        timestamps.append(dt)
-
-    # Spread duplicates within the same second with synthetic sub-second offsets
-    # Only needed when timestamps lack microsecond precision (all .000000)
-    if len(timestamps) > 1:
-        has_usec = any(t.microsecond != 0 for t in timestamps)
-        if not has_usec:
-            i = 0
-            while i < len(timestamps):
-                # Find run of identical timestamps
-                j = i + 1
-                while j < len(timestamps) and timestamps[j] == timestamps[i]:
-                    j += 1
-                run_len = j - i
-                if run_len > 1:
-                    # Spread evenly within that second
-                    for k in range(run_len):
-                        usec = int((k * 1000000) / run_len)
-                        timestamps[i + k] = timestamps[i + k].replace(microsecond=usec)
-                i = j
-
-    return timestamps
+@dataclass
+class Event:
+    dt: Optional[datetime]
+    text: str
+    src: Optional[int] = None        # source line index for unchanged lines
 
 
-def interpolate_timestamps(start_dt, end_dt, count, rate=None):
-    """Generate evenly-spaced timestamps between start and end.
-    If start == end and rate is provided (msg/s), spread using rate."""
-    if count <= 0:
-        return []
-    if count == 1:
-        return [start_dt]
+@dataclass
+class FileStats:
+    summaries: int = 0
+    restored: int = 0
+    warnings: List[str] = field(default_factory=list)
 
-    total_seconds = (end_dt - start_dt).total_seconds()
-    if total_seconds <= 0:
-        # Single-point window — use rate to compute spacing
-        if rate and rate > 0:
-            interval = 1.0 / rate
+
+class FileExpander:
+    def __init__(self, raw_lines: List[str], annotate: bool = False, name: str = ''):
+        self.raw, self.lines = group_records(raw_lines)
+        self.annotate = annotate
+        self.name = name
+        self.stats = FileStats()
+
+    # -- helpers ------------------------------------------------------------
+
+    def same_stream(self, line: Line, ref: Line) -> bool:
+        """Lines a single rdk_logger process could have written (same pid)."""
+        if ref.kind == 'rdk':
+            return line.kind == 'rdk' and line.pid == ref.pid
+        return True
+
+    def collect_block(self, h: int):
+        """At: and Suppressed: lines belonging to the header at index h."""
+        header = self.lines[h]
+        at_idx, slots, consumed = None, [], [h]
+        j, skipped = h + 1, 0
+        while j < len(self.lines) and skipped <= 20:
+            line = self.lines[j]
+            if not self.same_stream(line, header) or (header.kind == 'bare' and line.kind != 'bare'):
+                if header.kind == 'rdk' and line.kind == 'rdk':
+                    j, skipped = j + 1, skipped + 1
+                    continue
+                break
+            if at_idx is None and not slots and AT_RE.match(line.msg):
+                at_idx = j
+            elif SLOT_RE.match(line.msg):
+                slots.append(j)
+            else:
+                break
+            consumed.append(j)
+            j += 1
+        return at_idx, slots, consumed
+
+    def find_visible(self, h: int, header: Line, slots: List[Slot], cycles: int = 2):
+        """Locate the visible cycles before index h, newest first.
+
+        Fills slot.visible and returns a list of per-cycle dicts
+        {slot_index: line_index}.
+        """
+        found = []
+        order = list(range(len(slots) - 1, -1, -1))
+        j = h - 1
+        limit = max(0, h - 4000)
+        for _ in range(cycles):
+            cycle = {}
+            for s in order:
+                while j >= limit:
+                    line = self.lines[j]
+                    if header.kind == 'rdk' and not self.same_stream(line, header):
+                        j -= 1
+                        continue
+                    break
+                if j < limit or not same_message(self.lines[j].msg, slots[s].msg, header.kind != 'rdk'):
+                    if cycle:
+                        found.append(cycle)
+                    return found
+                cycle[s] = j
+                j -= 1
+            found.append(cycle)
+        return found
+
+    # -- timing ---------------------------------------------------------------
+
+    def plan(self, header: Line, info, slots: List[Slot], cycles_vis, at_times):
+        """Timestamps for every suppressed message, as (cycle, slot, dt, exact)."""
+        C = max(s.count for s in slots)
+        L = len(slots)
+        mode, detail, win = info.get('mode'), info.get('detail'), info.get('win')
+
+        cyc2 = cycles_vis[0] if cycles_vis else {}
+        cyc1 = cycles_vis[1] if len(cycles_vis) > 1 else {}
+        t_vis = [self.lines[i].dt for i in cyc2.values() if self.lines[i].dt]
+        lower = max(t_vis) if t_vis else None
+        t2 = self.lines[cyc2[0]].dt if 0 in cyc2 else None
+        t1 = self.lines[cyc1[0]].dt if 0 in cyc1 else None
+
+        ref = header.dt or lower
+        upper = header.dt
+        win_start = win_end = None
+        if win and ref:
+            win_start, win_end = parse_window(win, ref)
+            if lower is None:
+                lower = win_start
+        if lower is None:
+            lower = upper - ONE_SECOND if upper else None
+        if lower is None:
+            return [(c, s, None, False) for c in range(C) for s in range(L) if slots[s].count > c]
+
+        # Offsets of each slot within a cycle, learned from the last visible cycle.
+        offsets = [0.0] * L
+        if t2 and len(cyc2) == L:
+            for s in range(L):
+                d = self.lines[cyc2[s]].dt
+                offsets[s] = max((d - t2).total_seconds() if d else 0.0, offsets[s - 1] if s else 0.0)
+
+        hi = upper
+        if win_end is not None:
+            hi = min(hi, win_end + ONE_SECOND) if hi else win_end + ONE_SECOND
+        lo = max(lower, win_end) if win_end is not None else lower
+        if hi is None:
+            hi = lo + ONE_SECOND
+        if hi <= lo:
+            hi = lo + timedelta(microseconds=1000)
+
+        last_slot = max(s for s in range(L) if slots[s].count >= C)
+
+        starts, exact = None, [False] * C
+        if at_times:
+            at_times = sorted(t for t in at_times if t > lower - TOLERANCE)
+        if at_times:
+            starts, exact = self.starts_from_at(at_times, C, hi, header.kind == 'rdk')
         else:
-            interval = 0.004  # default 4ms for unknown burst
-        return [start_dt + timedelta(seconds=i * interval) for i in range(count)]
+            anchor = t2 or (win_start if win_start else lower)
+            g = None
+            candidates = []
+            if t1 and t2 and t2 > t1:
+                candidates.append((t2 - t1).total_seconds())
+            candidates += detail_gaps(mode or '', detail or '', L)
+            for cand in candidates:
+                last = anchor + timedelta(seconds=C * cand + offsets[last_slot])
+                if lo - TOLERANCE <= last < hi + TOLERANCE:
+                    g = cand
+                    break
+            if g is None:
+                target = lo + (hi - lo) / 2
+                g = ((target - anchor).total_seconds() - offsets[last_slot]) / C
+                if g <= 0:
+                    g = max((hi - lower).total_seconds(), 1e-3) / (C + 1)
+            starts = [anchor + timedelta(seconds=(c + 1) * g) for c in range(C)]
 
-    interval = total_seconds / (count - 1)
-    return [start_dt + timedelta(seconds=i * interval) for i in range(count)]
+        events = []
+        for c in range(C):
+            nxt = starts[c + 1] if c + 1 < C else hi
+            span = (nxt - starts[c]).total_seconds()
+            scale = 1.0
+            if L > 1 and offsets[-1] > 0 and span > 0 and offsets[-1] >= span:
+                scale = 0.9 * span / offsets[-1]
+            for s in range(L):
+                if slots[s].count > c:
+                    events.append((c, s, starts[c] + timedelta(seconds=offsets[s] * scale), exact[c] and s == 0))
+
+        return self.clamp(events, lower, upper)
+
+    @staticmethod
+    def starts_from_at(at_times, C, hi, gated):
+        """Cycle start times from an At: list.
+
+        rdk_logger records a cycle start only when the wall-clock second differs
+        from the last recorded one, so each missing cycle started later within
+        the same second as a recorded one. The missing cycles are shared out in
+        proportion to the time left in each such second and spread evenly.
+        """
+        if len(at_times) >= C:
+            return at_times[:C], [True] * C
+        extra = C - len(at_times)
+        ends = []
+        for i, t in enumerate(at_times):
+            end = t.replace(microsecond=0) + ONE_SECOND if gated else hi
+            if i + 1 < len(at_times):
+                end = min(end, at_times[i + 1])
+            end = min(end, hi)
+            ends.append(end if end > t else t + timedelta(milliseconds=1))
+        room = [(e - t).total_seconds() for t, e in zip(at_times, ends)]
+        total = sum(room)
+        share = [extra * r / total for r in room]
+        per = [int(x) for x in share]
+        for i in sorted(range(len(share)), key=lambda k: share[k] - per[k], reverse=True)[:extra - sum(per)]:
+            per[i] += 1
+        starts, exact = [], []
+        for t, end, k in zip(at_times, ends, per):
+            starts.append(t)
+            exact.append(True)
+            for j in range(k):
+                starts.append(t + (end - t) * (j + 1) / (k + 1))
+                exact.append(False)
+        return starts, exact
+
+    @staticmethod
+    def clamp(events, lower, upper):
+        """Keep times strictly increasing and inside (lower, upper)."""
+        if not events:
+            return events
+        times = [e[2] for e in events]
+        hi = upper if upper is not None and upper > lower else None
+        if times[0] <= lower or (hi is not None and times[-1] >= hi):
+            n = len(times)
+            first, last = min(times), max(times)
+            span = (last - first).total_seconds()
+            end = hi if hi is not None else lower + (last - first) + ONE_SECOND
+            room = (end - lower).total_seconds()
+            new = []
+            for k, t in enumerate(times):
+                pos = (t - first).total_seconds() / span if span > 0 else (k / (n - 1) if n > 1 else 0.0)
+                new.append(lower + timedelta(seconds=room * (1 + pos * (n - 1)) / (n + 1)))
+            times = new
+        for i in range(1, len(times)):
+            if times[i] <= times[i - 1]:
+                times[i] = times[i - 1] + timedelta(microseconds=1)
+        return [(c, s, t, x) for (c, s, _, x), t in zip(events, times)]
+
+    # -- main loop ------------------------------------------------------------
+
+    def expand(self) -> List[str]:
+        out: List[Event] = []
+        skip = set()
+        for i, line in enumerate(self.lines):
+            if i in skip:
+                continue
+            hm = HEADER_RE.match(line.msg)
+            if hm:
+                try:
+                    handled = self.expand_header(i, line, hm, out, skip)
+                except Exception as exc:          # keep the original lines on any surprise
+                    self.stats.warnings.append(f'line {i + 1}: {exc}')
+                    handled = False
+                if handled:
+                    continue
+            elif SLOT_RE.match(line.msg) and line.kind != 'bare':
+                if self.expand_orphan_slots(i, out, skip):
+                    continue
+            out.append(Event(line.dt, self.raw[i], i))
+        return [e.text for e in out]
+
+    def expand_header(self, h, header, hm, out, skip) -> bool:
+        info = hm.groupdict()
+        n = int(info['n'])
+        at_idx, slot_idx, consumed = self.collect_block(h)
+
+        if info['msg'] is not None:
+            slots = [Slot(info['msg'], n, header)]
+        elif slot_idx:
+            slots = []
+            for j in slot_idx:
+                sm = SLOT_RE.match(self.lines[j].msg)
+                slots.append(Slot(sm.group('msg'), int(sm.group('n')), self.lines[j]))
+        else:
+            plen = int(info['plen'])
+            slots = self.pattern_from_visible(h, header, plen, n)
+            if not slots:
+                self.stats.warnings.append(f'line {h + 1}: pattern lines not found, summary kept')
+                return False
+
+        if info['nots']:
+            vis = self.find_visible(h, header, slots)
+            texts = [self.lines[vis[0][s]].raw if vis and s in vis[0] else slot.msg
+                     for s, slot in enumerate(slots)]
+            restored = [texts[s] for _ in range(n) for s in range(len(slots))]
+            for j in consumed:
+                skip.add(j)
+            out.extend(Event(None, r) for r in restored)
+            self.stats.summaries += 1
+            self.stats.restored += len(restored)
+            return True
+
+        cycles_vis = self.find_visible(h, header, slots)
+        for s, slot in enumerate(slots):
+            for cyc in cycles_vis:
+                if s in cyc:
+                    slot.visible.append(cyc[s])
+            if slot.visible:
+                slot.template = self.lines[slot.visible[0]]
+                slot.msg = slot.template.msg
+            elif slot.template.kind == 'bare' and header.kind == 'bare':
+                slot.template = self.nearest_timestamped(h)
+
+        ref = header.dt or (self.lines[max(cycles_vis[0].values())].dt if cycles_vis and cycles_vis[0] else None)
+        at_times = None
+        if at_idx is not None and ref is not None:
+            at_times = parse_at_list(AT_RE.match(self.lines[at_idx].msg).group('list'), ref)
+
+        events = self.plan(header, info, slots, cycles_vis, at_times)
+        restored = []
+        for c, s, dt, exact in events:
+            text = render(slots[s].template, dt, slots[s].msg)
+            if self.annotate:
+                text += '  [expanded:%s]' % ('exact' if exact else 'estimated')
+            restored.append(Event(dt, text))
+
+        anchor = max((i for cyc in cycles_vis for i in cyc.values()), default=None)
+        self.insert(out, restored, anchor)
+        for j in consumed:
+            skip.add(j)
+        self.stats.summaries += 1
+        self.stats.restored += len(restored)
+        return True
+
+    def pattern_from_visible(self, h, header, plen, n) -> List[Slot]:
+        """Pattern for a multi-message summary without Suppressed: lines.
+
+        The last visible cycle is the pattern, in order (rdk_logger), and the
+        shell suppressor writes the two cycles right before its summary.
+        """
+        idx = []
+        j = h - 1
+        while j >= 0 and len(idx) < plen:
+            if header.kind != 'rdk' or self.same_stream(self.lines[j], header):
+                idx.append(j)
+            j -= 1
+        if len(idx) < plen:
+            return []
+        idx.reverse()
+        return [Slot(self.lines[i].msg, n, self.lines[i]) for i in idx]
+
+    def nearest_timestamped(self, h) -> Line:
+        for j in range(h - 1, max(-1, h - 50), -1):
+            if self.lines[j].kind != 'bare':
+                return self.lines[j]
+        return Line('', '', 'bare')
+
+    def expand_orphan_slots(self, i, out, skip) -> bool:
+        """Suppressed: lines whose header went to another file (other module).
+
+        Without the header only the count is known, so the messages are spread
+        evenly between their last visible occurrence and the breakdown line.
+        """
+        first = self.lines[i]
+        group = [i]
+        j = i + 1
+        while j < len(self.lines) and SLOT_RE.match(self.lines[j].msg) and self.same_stream(self.lines[j], first):
+            group.append(j)
+            j += 1
+        slots = []
+        for k in group:
+            sm = SLOT_RE.match(self.lines[k].msg)
+            slots.append(Slot(sm.group('msg'), int(sm.group('n')), self.lines[k]))
+        cycles_vis = self.find_visible(i, first, slots)
+        for s, slot in enumerate(slots):
+            if cycles_vis and s in cycles_vis[0]:
+                slot.template = self.lines[cycles_vis[0][s]]
+                slot.msg = slot.template.msg
+        events = self.plan(first, {}, slots, cycles_vis, None)
+        restored = [Event(dt, render(slots[s].template, dt, slots[s].msg)
+                          + ('  [expanded:estimated]' if self.annotate else ''))
+                    for c, s, dt, _ in events]
+        anchor = max((k for cyc in cycles_vis for k in cyc.values()), default=None)
+        self.insert(out, restored, anchor)
+        skip.update(group)
+        self.stats.summaries += 1
+        self.stats.restored += len(restored)
+        return True
+
+    @staticmethod
+    def insert(out: List[Event], restored: List[Event], anchor: Optional[int]):
+        """Insert restored messages after the anchor line, merged by time with
+        the lines that other processes wrote between the anchor and the summary."""
+        pos = len(out)
+        if anchor is not None:
+            for k in range(len(out) - 1, -1, -1):
+                if out[k].src == anchor:
+                    pos = k + 1
+                    break
+        tail = out[pos:]
+        del out[pos:]
+        prev = out[-1].dt if out else None
+        eff = []
+        for e in tail:
+            prev = e.dt or prev
+            eff.append(prev)
+        t = 0
+        for r in restored:
+            if r.dt is not None:
+                while t < len(tail) and eff[t] is not None and eff[t] <= r.dt:
+                    out.append(tail[t])
+                    t += 1
+            out.append(r)
+        out.extend(tail[t:])
 
 
-def parse_rate(timing_detail):
-    """Extract msg/s rate from timing detail like '~250 msg/s'."""
-    m = re.search(r'~?(\d+)\s*msg/s', timing_detail)
-    return float(m.group(1)) if m else None
+def expand_text(text: str, annotate: bool = False, name: str = ''):
+    """Expand one file's text. Returns (new_text, FileStats)."""
+    lines = text.split('\n')
+    final_newline = lines and lines[-1] == ''
+    if final_newline:
+        lines = lines[:-1]
+    fx = FileExpander(lines, annotate, name)
+    result = fx.expand()
+    return '\n'.join(result) + ('\n' if final_newline else ''), fx.stats
 
 
-def parse_interval(timing_detail):
-    """Extract interval from timing detail like '~every 2s' or '~every 3min'."""
-    m = re.search(r'~?every\s+(\d+)(min|s|ms)', timing_detail)
-    if not m:
-        return None
-    val = int(m.group(1))
-    unit = m.group(2)
-    if unit == 'min':
-        return val * 60.0
-    elif unit == 's':
-        return float(val)
-    elif unit == 'ms':
-        return val / 1000.0
+def has_summaries(data: bytes) -> bool:
+    return b'[SUPPRESS] ' in data or b'Suppressed: "' in data
+
+
+def expand_bytes(data: bytes, annotate=False, name=''):
+    if not has_summaries(data) or b'\x00' in data[:8192]:
+        return data, None
+    text = data.decode('utf-8', errors='surrogateescape')
+    new, stats = expand_text(text, annotate, name)
+    if stats.summaries == 0:
+        return data, stats
+    return new.encode('utf-8', errors='surrogateescape'), stats
+
+
+# ---------------------------------------------------------------------------
+# Inputs and outputs
+# ---------------------------------------------------------------------------
+
+ARCHIVE_SUFFIXES = [('.tar.gz', 'gz'), ('.tgz', 'gz'), ('.tar.bz2', 'bz2'), ('.tbz2', 'bz2'),
+                    ('.tar.xz', 'xz'), ('.txz', 'xz'), ('.tar', '')]
+
+
+def archive_kind(path: str):
+    low = path.lower()
+    for suffix, comp in ARCHIVE_SUFFIXES:
+        if low.endswith(suffix):
+            return suffix, comp
     return None
 
 
-def format_log_line(dt, level, module, pid, message):
-    """Format a reconstructed log line in RDK format."""
-    ts_str = dt.strftime('%Y-%m-%dT%H:%M:%S.') + f'{dt.microsecond:06d}'
-    return f'{ts_str} [{level:<5}] [{module}] [{pid}] {message}'
+def default_output(path: str) -> str:
+    path = path.rstrip('/')
+    kind = archive_kind(path)
+    if kind:
+        return path[:len(path) - len(kind[0])] + '_expanded' + path[len(path) - len(kind[0]):]
+    root, ext = os.path.splitext(path)
+    return (root + '_expanded' + ext) if not os.path.isdir(path) else path + '_expanded'
 
 
-def format_expanded_marker(dt, level, module, pid, message, index, total,
-                          annotate=False, confidence=None):
-    """Format a reconstructed log line in RDK format."""
-    msg = message.rstrip('\n')
-    line = format_log_line(dt, level, module, pid, msg)
-    if annotate and confidence:
-        line += f'  [~ {confidence}]'
-    return line
+def report(name, stats):
+    if stats and stats.summaries:
+        print(f'  {name}: {stats.summaries} summaries, {stats.restored} messages restored', file=sys.stderr)
+    if stats:
+        for w in stats.warnings:
+            print(f'  {name}: warning: {w}', file=sys.stderr)
 
 
-def reemit_line(template, dt, message, annotate=False, confidence=None):
-    """Reconstruct a suppressed line in the SAME style as `template`.
-
-    `template` is a parsed line (the visible cycle the suppression replaced).
-    - 'rdk':     <ISO-T ts> [lvl] [mod] [pid] <msg>
-    - 'generic': <ts in original format> <msg>
-    - 'bare':    <msg>              (no timestamp available)
-    """
-    msg = message.rstrip('\n')
-    style = template['style'] if template else 'rdk'
-
-    if style == 'rdk' and dt is not None:
-        line = format_log_line(
-            dt,
-            template['level'] if template and template['level'] else 'INFO',
-            template['module'] if template and template['module'] else '-',
-            template['pid'] if template and template['pid'] else '-',
-            msg)
-    elif style == 'onewifi' and dt is not None:
-        lvl = template['level'] if template and template.get('level') else 'I'
-        sep = template.get('ow_sep', '  ') if template else '  '
-        line = f"[OneWifi] {dt.strftime(template['ts_fmt'])}<{lvl}>{sep}{msg}"
-    elif style == 'generic' and dt is not None:
-        pre = template.get('ts_pre', '') if template else ''
-        post = template.get('ts_post', '') if template else ''
-        line = f"{pre}{dt.strftime(template['ts_fmt'])}{post} {msg}"
-    else:
-        line = msg  # bare, or no timestamp to place
-
-    if annotate and confidence:
-        line += f'  [~ {confidence}]'
-    return line
+def expand_archive(src: str, dst: str, annotate: bool):
+    comp = archive_kind(dst)[1] if archive_kind(dst) else archive_kind(src)[1]
+    totals = [0, 0, 0]
+    with tarfile.open(src, 'r:*') as tin, tarfile.open(dst, 'w:' + comp if comp else 'w',
+                                                       format=tin.format) as tout:
+        for member in tin:
+            if not member.isfile():
+                tout.addfile(member)
+                continue
+            data = tin.extractfile(member).read()
+            new, stats = expand_bytes(data, annotate, member.name)
+            report(member.name, stats)
+            if stats and stats.summaries:
+                totals[0] += 1
+                totals[1] += stats.summaries
+                totals[2] += stats.restored
+            info = copy.copy(member)
+            info.size = len(new)
+            tout.addfile(info, _BytesReader(new))
+    return totals
 
 
-def expand_suppressed_logs(input_lines, annotate=False):
-    """Process log lines and expand [SUPPRESS] entries."""
-    output = []
-    i = 0
-    lines = list(input_lines)
-    recent_messages = []  # Track recent messages for multi-pattern reconstruction
+class _BytesReader:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
 
-    while i < len(lines):
-        line = lines[i].rstrip('\n')
-        parsed = parse_log_line(line)
-
-        if not parsed:
-            output.append(line)
-            i += 1
-            continue
-
-        message = parsed['message']
-
-        # Skip [SUPPRESS] multi-message per-string breakdown lines. The
-        # multi-message expansion already reconstructs these individual
-        # messages from the visible pattern cycles, so keeping the breakdown
-        # lines would duplicate output and pollute the pattern lookback
-        # (recent_messages) used for reconstruction.
-        if SUPPRESS_BREAKDOWN_RE.match(message):
-            i += 1
-            continue
-
-        # Check for [SUPPRESS] "(no timestamp)" variant (shell suppressor on
-        # component files whose lines carry no timestamp). Re-emit N copies of
-        # the message with no timestamp, matching the visible cycles' style.
-        m_nots = SUPPRESS_NOTS_RE.search(message)
-        if m_nots:
-            suppressed_msg = m_nots.group(1)
-            repeat_count = int(m_nots.group(2))
-            template = recent_messages[-1] if recent_messages else parsed
-            for _ in range(repeat_count):
-                output.append(reemit_line(
-                    template, None, suppressed_msg,
-                    annotate=annotate,
-                    confidence='no-timestamp' if annotate else None))
-            i += 1
-            continue
-
-        # Check for [SUPPRESS] single-message
-        m_single = SUPPRESS_SINGLE_RE.search(message)
-        if m_single:
-            suppressed_msg = m_single.group(1)
-            repeat_count = int(m_single.group(2))
-            behavior = m_single.group(3)
-            timing_detail = m_single.group(4).strip()
-            window_str = m_single.group(5)
-
-            # Reference datetime: the SUPPRESS line's own timestamp (rdk_logger),
-            # or — for a BARE shell-suppressor summary — the last visible cycle's
-            # date pushed to end-of-day so window times resolve on the right day
-            # without a false "previous day" shift or ref clamp.
-            if parsed['dt'] is not None:
-                ref_dt = parsed['dt']
-                line_has_ts = True
-            else:
-                _base = recent_messages[-1]['dt'] if (recent_messages and recent_messages[-1]['dt']) else datetime.now()
-                ref_dt = _base.replace(hour=23, minute=59, second=59, microsecond=999999)
-                line_has_ts = False
-
-            # Emit template: rdk lines carry their own prefix; bare/generic
-            # shell-suppressor lines borrow the last visible cycle's format.
-            emit_template = parsed if parsed['style'] == 'rdk' else (
-                recent_messages[-1] if recent_messages else parsed)
-
-            # Parse window
-            start_dt, end_dt = parse_window(window_str, ref_dt)
-
-            # Check if next line is "At:" (sporadic timestamps)
-            sporadic_timestamps = None
-            if i + 1 < len(lines):
-                next_line = lines[i + 1].rstrip('\n')
-                next_parsed = parse_log_line(next_line)
-                if next_parsed:
-                    at_match = AT_LINE_RE.match(next_parsed['message'])
-                    if at_match:
-                        sporadic_timestamps = parse_at_timestamps(
-                            at_match.group(1), ref_dt)
-                        i += 1  # consume the At: line
-
-            # Determine timestamps for expansion
-            if sporadic_timestamps and len(sporadic_timestamps) > 0:
-                # Sporadic: use exact timestamps
-                # Guard: ensure first expanded is not before last visible cycle
-                if recent_messages and recent_messages[-1]['dt']:
-                    last_visible_ts = recent_messages[-1]['dt']
-                    for si in range(len(sporadic_timestamps)):
-                        if sporadic_timestamps[si] <= last_visible_ts:
-                            # Shift to just after last visible
-                            sporadic_timestamps[si] = last_visible_ts + timedelta(
-                                microseconds=(si + 1) * 1000)
-                expand_times = sporadic_timestamps
-                # If we have fewer timestamps than repeat_count (due to 1s gate),
-                # fill remaining with interpolated times
-                if len(expand_times) < repeat_count and start_dt and end_dt:
-                    remaining = repeat_count - len(expand_times)
-                    last_ts = expand_times[-1] if expand_times else start_dt
-                    gap = (end_dt - last_ts).total_seconds() / (remaining + 1)
-                    for j in range(1, remaining + 1):
-                        expand_times.append(last_ts + timedelta(seconds=j * gap))
-            elif start_dt and end_dt:
-                # Periodic/Burst: interpolate using rate for proper spacing
-                rate = parse_rate(timing_detail)
-                if behavior == 'periodic' and start_dt != end_dt and repeat_count > 1:
-                    # Window start = detection time (same as last visible cycle).
-                    # First suppressed msg is one interval AFTER detection.
-                    # Spread N messages evenly from (start + offset) to end.
-                    offset = (end_dt - start_dt).total_seconds() / repeat_count
-                    actual_start = start_dt + timedelta(seconds=offset)
-                    expand_times = interpolate_timestamps(
-                        actual_start, end_dt, repeat_count)
-                elif behavior == 'periodic' and repeat_count == 1:
-                    # Single suppressed periodic message: place at end_dt
-                    expand_times = [end_dt]
-                else:
-                    # Burst or single-point periodic ("at HH:MM:SS"):
-                    # All suppressed msgs happened between last_visible and SUPPRESS line.
-                    if recent_messages and recent_messages[-1]['dt']:
-                        last_visible_ts = recent_messages[-1]['dt']
-                        actual_start = last_visible_ts + timedelta(microseconds=100)
-                    else:
-                        last_visible_ts = None
-                        actual_start = start_dt
-                    # Cap end at the SUPPRESS line time for rdk_logger (messages
-                    # can't be after it). For a bare shell summary there is no
-                    # line timestamp, so cap at the window end instead.
-                    cap_dt = ref_dt if line_has_ts else (end_dt or ref_dt)
-                    actual_end = cap_dt - timedelta(microseconds=100)
-                    if actual_end <= actual_start:
-                        # Extremely tight window — use minimal spacing
-                        actual_start = last_visible_ts + timedelta(microseconds=10) \
-                            if last_visible_ts else start_dt
-                        actual_end = cap_dt - timedelta(microseconds=10)
-                    expand_times = interpolate_timestamps(
-                        actual_start, actual_end, repeat_count)
-            else:
-                expand_times = []
-
-            # Determine confidence level for annotation
-            if annotate:
-                if sporadic_timestamps and len(sporadic_timestamps) > 0:
-                    # Check if timestamps have real microsecond precision
-                    has_usec = any(t.microsecond != 0 for t in sporadic_timestamps)
-                    confidence = 'exact' if has_usec else 'timestamp ±1s'
-                elif behavior == 'periodic':
-                    confidence = 'periodic ±interval'
-                elif behavior == 'burst':
-                    confidence = 'burst ±rate'
-                else:
-                    confidence = 'interpolated'
-
-            # Expand each repetition (re-emit in the visible cycle's style)
-            for idx, dt in enumerate(expand_times, 1):
-                output.append(reemit_line(
-                    emit_template, dt, suppressed_msg,
-                    annotate=annotate,
-                    confidence=confidence if annotate else None))
-
-            i += 1
-            continue
-
-        # Check for [SUPPRESS] multi-message pattern
-        m_multi = SUPPRESS_MULTI_RE.search(message)
-        if m_multi:
-            pattern_len = int(m_multi.group(1))
-            repeat_count = int(m_multi.group(2))
-            behavior = m_multi.group(3)
-            timing_detail = m_multi.group(4).strip()
-            window_str = m_multi.group(5)
-
-            ref_dt = None
-            if parsed['dt'] is not None:
-                ref_dt = parsed['dt']
-                line_has_ts = True
-            else:
-                _base = recent_messages[-1]['dt'] if (recent_messages and recent_messages[-1]['dt']) else datetime.now()
-                ref_dt = _base.replace(hour=23, minute=59, second=59, microsecond=999999)
-                line_has_ts = False
-            start_dt, end_dt = parse_window(window_str, ref_dt)
-
-            # Check if next line is "At:" (sporadic timestamps — cycle starts)
-            sporadic_timestamps = None
-            if i + 1 < len(lines):
-                next_line = lines[i + 1].rstrip('\n')
-                next_parsed = parse_log_line(next_line)
-                if next_parsed:
-                    at_match = AT_LINE_RE.match(next_parsed['message'])
-                    if at_match:
-                        sporadic_timestamps = parse_at_timestamps(
-                            at_match.group(1), ref_dt)
-                        i += 1  # consume the At: line
-
-            # Look backward in recent_messages for the pattern
-            # The 2 visible cycles before suppression give us the pattern
-            pattern_msgs = []
-            intra_offsets = []  # timing offsets within a cycle (learned from visible cycles)
-            cycle_entries = []
-            if len(recent_messages) >= pattern_len:
-                cycle_entries = recent_messages[-pattern_len:]
-                pattern_msgs = [m['message'] for m in cycle_entries]
-                # Learn intra-cycle timing from the last visible cycle's timestamps
-                if cycle_entries[0]['dt']:
-                    first_ts = cycle_entries[0]['dt']
-                    for entry in cycle_entries:
-                        ts = entry['dt'] if entry['dt'] else first_ts
-                        intra_offsets.append((ts - first_ts).total_seconds())
-
-            # Generate timestamps: use cycle interval for proper spacing
-            # Each cycle starts at interval apart; messages within cycle use learned offsets
-            # Window start = detection time; first suppressed cycle is one interval after.
-            total_msgs = repeat_count * pattern_len
-            if sporadic_timestamps and len(sporadic_timestamps) > 0:
-                # Guard: ensure first cycle start is not before last visible cycle
-                if recent_messages and recent_messages[-1]['dt']:
-                    last_visible_ts = recent_messages[-1]['dt']
-                    for si in range(len(sporadic_timestamps)):
-                        if sporadic_timestamps[si] <= last_visible_ts:
-                            sporadic_timestamps[si] = last_visible_ts + timedelta(
-                                microseconds=(si + 1) * 1000)
-                # Sporadic multi-message: each At: timestamp is a cycle start
-                expand_times = []
-                for cycle_idx, cycle_start in enumerate(sporadic_timestamps):
-                    if cycle_idx >= repeat_count:
-                        break
-                    for msg_idx in range(pattern_len):
-                        offset = intra_offsets[msg_idx] if msg_idx < len(intra_offsets) else msg_idx * 0.1
-                        expand_times.append(
-                            cycle_start + timedelta(seconds=offset))
-                # Fill remaining cycles if At: had fewer timestamps than repeat_count
-                if len(sporadic_timestamps) < repeat_count and start_dt and end_dt:
-                    last_cycle_ts = sporadic_timestamps[-1]
-                    remaining_cycles = repeat_count - len(sporadic_timestamps)
-                    gap = (end_dt - last_cycle_ts).total_seconds() / (remaining_cycles + 1)
-                    for rc in range(1, remaining_cycles + 1):
-                        cycle_start = last_cycle_ts + timedelta(seconds=rc * gap)
-                        for msg_idx in range(pattern_len):
-                            offset = intra_offsets[msg_idx] if msg_idx < len(intra_offsets) else msg_idx * 0.1
-                            expand_times.append(
-                                cycle_start + timedelta(seconds=offset))
-            elif start_dt and end_dt:
-                cycle_interval = parse_interval(timing_detail)
-                if cycle_interval and cycle_interval > 0:
-                    # Offset by one cycle interval (window start = detection time)
-                    actual_start = start_dt + timedelta(seconds=cycle_interval)
-                    expand_times = []
-                    for cycle in range(repeat_count):
-                        cycle_start = actual_start + timedelta(
-                            seconds=cycle * cycle_interval)
-                        for msg_idx in range(pattern_len):
-                            offset = intra_offsets[msg_idx] if msg_idx < len(intra_offsets) else msg_idx * 0.1
-                            expand_times.append(
-                                cycle_start + timedelta(seconds=offset))
-                elif behavior == 'burst':
-                    # Burst multi-message: derive cycle interval from rate
-                    # and use learned intra_offsets for non-uniform internal gaps
-                    rate = parse_rate(timing_detail)
-                    if recent_messages and recent_messages[-1]['dt']:
-                        last_visible_ts = recent_messages[-1]['dt']
-                        burst_interval = (1.0 / rate) if rate and rate > 0 else 0.004
-                        actual_start = last_visible_ts + timedelta(
-                            seconds=burst_interval)
-                    else:
-                        actual_start = start_dt
-                    # Cycle interval = pattern_len / rate (time for one full cycle)
-                    if rate and rate > 0 and intra_offsets:
-                        cycle_time = float(pattern_len) / rate
-                        expand_times = []
-                        for cycle in range(repeat_count):
-                            cycle_start = actual_start + timedelta(
-                                seconds=cycle * cycle_time)
-                            for msg_idx in range(pattern_len):
-                                offset = intra_offsets[msg_idx] if msg_idx < len(intra_offsets) else msg_idx * burst_interval
-                                expand_times.append(
-                                    cycle_start + timedelta(seconds=offset))
-                    else:
-                        expand_times = interpolate_timestamps(
-                            actual_start, actual_start, total_msgs, rate=rate)
-                else:
-                    # Fallback: plain interpolation
-                    rate = parse_rate(timing_detail)
-                    expand_times = interpolate_timestamps(
-                        start_dt, end_dt, total_msgs, rate=rate)
-            else:
-                expand_times = []
-
-            # Clamp: for rdk_logger, all expanded timestamps must be < ref_dt
-            # (the SUPPRESS line time). A bare shell summary has no line time, so
-            # the clamp is skipped (window end already bounds the reconstruction).
-            if line_has_ts and expand_times and expand_times[-1] >= ref_dt:
-                # Compress to fit between first expanded and ref_dt
-                clamp_start = expand_times[0]
-                if recent_messages and recent_messages[-1]['dt']:
-                    last_visible_ts = recent_messages[-1]['dt']
-                    clamp_start = max(clamp_start,
-                        last_visible_ts + timedelta(microseconds=100))
-                clamp_end = ref_dt - timedelta(microseconds=100)
-                if clamp_end > clamp_start:
-                    expand_times = interpolate_timestamps(
-                        clamp_start, clamp_end, total_msgs)
-
-            # Determine confidence level for annotation
-            if annotate:
-                if sporadic_timestamps and len(sporadic_timestamps) > 0:
-                    has_usec = any(t.microsecond != 0 for t in sporadic_timestamps)
-                    confidence = 'exact' if has_usec else 'timestamp ±1s'
-                elif behavior == 'periodic':
-                    confidence = 'periodic ±interval'
-                elif behavior == 'burst':
-                    confidence = 'burst ±rate'
-                else:
-                    confidence = 'interpolated'
-
-            # Expand (re-emit each slot in its visible cycle's style)
-            for idx in range(total_msgs):
-                if idx < len(expand_times):
-                    dt = expand_times[idx]
-                else:
-                    dt = end_dt if end_dt else ref_dt
-
-                slot = idx % pattern_len
-                if pattern_msgs:
-                    msg = pattern_msgs[slot].rstrip('\n')
-                else:
-                    msg = f'[pattern msg {slot + 1}/{pattern_len}]'
-
-                # Per-slot template: rdk lines use the SUPPRESS line's prefix;
-                # bare/generic lines use the matching visible cycle slot.
-                if parsed['style'] == 'rdk':
-                    slot_template = parsed
-                elif slot < len(cycle_entries):
-                    slot_template = cycle_entries[slot]
-                elif recent_messages:
-                    slot_template = recent_messages[-1]
-                else:
-                    slot_template = parsed
-
-                output.append(reemit_line(
-                    slot_template, dt, msg,
-                    annotate=annotate,
-                    confidence=confidence if annotate else None))
-
-            i += 1
-            recent_messages = []
-            continue
-
-        # Normal line — output as-is and track for multi-pattern lookback
-        output.append(line)
-        recent_messages.append(parsed)
-        # Keep only last 20 messages for pattern lookback
-        if len(recent_messages) > 20:
-            recent_messages = recent_messages[-20:]
-
-        i += 1
-
-    return output
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = len(self.data) - self.pos
+        chunk = self.data[self.pos:self.pos + n]
+        self.pos += len(chunk)
+        return chunk
 
 
-def main():
+def expand_directory(src: str, dst: str, annotate: bool):
+    totals = [0, 0, 0]
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        target = os.path.join(dst, rel) if rel != '.' else dst
+        os.makedirs(target, exist_ok=True)
+        for f in sorted(files):
+            sp, tp = os.path.join(root, f), os.path.join(target, f)
+            if os.path.islink(sp):
+                os.symlink(os.readlink(sp), tp)
+                continue
+            with open(sp, 'rb') as fh:
+                data = fh.read()
+            new, stats = expand_bytes(data, annotate, os.path.join(rel, f))
+            report(os.path.normpath(os.path.join(rel, f)), stats)
+            with open(tp, 'wb') as fh:
+                fh.write(new)
+            shutil.copystat(sp, tp)
+            if stats and stats.summaries:
+                totals[0] += 1
+                totals[1] += stats.summaries
+                totals[2] += stats.restored
+    return totals
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='Expand [SUPPRESS] log lines back into individual messages.')
-    parser.add_argument('logfile', help='Input log file path')
-    parser.add_argument('--output', '-o', help='Output file (default: stdout)')
-    parser.add_argument('--annotate', '-a', action='store_true',
-                        help='Mark reconstructed lines with confidence level')
-    args = parser.parse_args()
+        description='Restore log messages collapsed into [SUPPRESS] summaries by RDK log suppression.')
+    parser.add_argument('input', help='log archive (.tgz/.tar[.gz|.bz2|.xz]), directory, or log file')
+    parser.add_argument('-o', '--output',
+                        help='output archive/directory/file (default: <input>_expanded; '
+                             'a single log file goes to stdout)')
+    parser.add_argument('-a', '--annotate', action='store_true',
+                        help='tag restored lines with [expanded:exact|estimated]')
+    args = parser.parse_args(argv)
 
-    try:
-        with open(args.logfile, 'r') as f:
-            input_lines = f.readlines()
-    except FileNotFoundError:
-        print(f'Error: File not found: {args.logfile}', file=sys.stderr)
-        sys.exit(1)
-    except PermissionError:
-        print(f'Error: Permission denied: {args.logfile}', file=sys.stderr)
-        sys.exit(1)
+    src = args.input
+    if not os.path.exists(src):
+        parser.error(f'input not found: {src}')
 
-    expanded = expand_suppressed_logs(input_lines, annotate=args.annotate)
+    if os.path.isdir(src) or (os.path.isfile(src) and tarfile.is_tarfile(src)):
+        dst = args.output or default_output(src)
+        if os.path.abspath(dst) == os.path.abspath(src):
+            parser.error('output must differ from input')
+        if os.path.isdir(src):
+            if os.path.exists(dst):
+                parser.error(f'output already exists: {dst}')
+            files, summaries, restored = expand_directory(src, dst, args.annotate)
+        else:
+            if not archive_kind(dst):
+                parser.error('archive output needs a .tgz/.tar.gz/.tar/.tar.bz2/.tar.xz name')
+            files, summaries, restored = expand_archive(src, dst, args.annotate)
+        print(f'{dst}: {files} files expanded, {summaries} summaries, {restored} messages restored',
+              file=sys.stderr)
+        return 0
 
+    with open(src, 'rb') as fh:
+        data = fh.read()
+    new, stats = expand_bytes(data, args.annotate, src)
+    report(os.path.basename(src), stats)
     if args.output:
-        with open(args.output, 'w') as f:
-            for line in expanded:
-                f.write(line + '\n')
-        print(f'Expanded log written to: {args.output}', file=sys.stderr)
-        print(f'  Input lines:  {len(input_lines)}', file=sys.stderr)
-        print(f'  Output lines: {len(expanded)}', file=sys.stderr)
+        with open(args.output, 'wb') as fh:
+            fh.write(new)
     else:
-        for line in expanded:
-            print(line)
+        sys.stdout.buffer.write(new)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
